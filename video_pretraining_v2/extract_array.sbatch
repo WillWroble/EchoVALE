@@ -23,9 +23,9 @@ export OMP_NUM_THREADS=4
 
 python -u extract_jepa_clips.py \
     --avi_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA/avi_manifest.csv \
-    --study_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/manifests/platon_test.txt \
-    --encoder_checkpoint /lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA/checkpoints/echojepa_vitl_mimic_bch_cooldown/latest.pt \
-    --output_dir embeddings/echojepa_vitl_mimic_bch_cooldown_shards_test \
+    --study_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/manifests/platon_all.txt \
+    --encoder_checkpoint /lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA/checkpoints/fl/baseline_vitl_v2/internal/latest.pt \
+    --output_dir embeddings/fl_echojepa_baseline_v2/ \
     --num_clips 4 \
     --batch_size 16 \
     --n_tasks 128

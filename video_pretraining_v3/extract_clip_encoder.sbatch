@@ -7,7 +7,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=60G
 #SBATCH --time=24:00:00
-#SBATCH --array=37-40,57-127%32
+#SBATCH --array=0-127
 #SBATCH --exclude=gpu-b11-3,gpu-10-3,gpu-20-1,gpu-b07-0,gpu-26-0,gpu-26-1,gpu-26-5,gpu-21-1,gpu-21-2
 ##SBATCH --exclude=gpu-b07-0,gpu-b07-1,gpu-b07-2,gpu-b07-3,gpu-b08-0,gpu-b09-0,gpu-b11-0,gpu-b11-1,gpu-b11-2,gpu-b11-3
 source ~/miniconda3/etc/profile.d/conda.sh
@@ -18,10 +18,10 @@ export PYTHONPATH=/lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA:$PYTHONPATH
 export OMP_NUM_THREADS=4
 python -u extract_clip_encoder.py \
     --avi_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA/avi_manifest.csv \
-    --study_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/manifests/platon_all.txt \
+    --study_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/manifests/platon_test.txt \
     --encoder_checkpoint /lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA/checkpoints/echojepa_vitl_mimic_bch_cooldown/latest.pt \
-    --v3_checkpoint results/v4/best.pt \
-    --output_dir embeddings/clip_encoder_v4_best_shards \
+    --v3_checkpoint results/v3/best.pt \
+    --output_dir embeddings/clip_encoder_v3_best_shards_test \
     --num_clips 4 \
     --batch_size 8 \
     --n_tasks 128

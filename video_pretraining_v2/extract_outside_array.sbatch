@@ -17,10 +17,10 @@ mkdir -p logs embeddings/shards_outside
 export PYTHONPATH=/lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA:$PYTHONPATH
 export OMP_NUM_THREADS=4
 python -u extract_jepa_clips.py \
-    --avi_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA/avi_manifest_bermuda.csv \
-    --study_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/manifests/study_bermuda.txt \
-    --encoder_checkpoint /lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA/checkpoints/echojepa_vitl_mimic_bch_cooldown/latest.pt \
-    --output_dir embeddings/echojepa_vitl_mimic_bch_cooldown_bermuda_shards \
+    --avi_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA/avi_manifest_outside.csv \
+    --study_manifest /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/manifests/study_outside.txt \
+    --encoder_checkpoint /lab-share/Cardio-Mayourian-e2/Public/Echo_JEPA/checkpoints/fl/baseline_vitl_v2/internal/latest.pt \
+    --output_dir  embeddings/fl_echojepa_baseline_v2_outside/ \
     --num_clips 4 \
     --batch_size 16 \
     --n_tasks 8

@@ -10,5 +10,5 @@ conda activate /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/env
 cd /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/video_pretraining_v2
 
 python -u merge_shards.py \
-    --shard_dir embeddings/echojepa_vitl_mimic_bch_cooldown_shards_test \
-    --output embeddings/jepa_clips_4x1024_MIMIC_test.npz
+    --shard_dir embeddings/fl_echojepa_baseline_v2_outside \
+    --output embeddings/fl_echojepa_baseline_v2_4x1024_outside.npz

@@ -10,5 +10,5 @@ conda activate /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/env
 cd /lab-share/Cardio-Mayourian-e2/Public
 
 python -u Echo_Clip/video_pretraining_v2/merge_shards_hdf5.py \
-    --shard_dir Echo_Clip/video_pretraining_v2/embeddings/echojepa_vitl_mimic_bch_cooldown_shards_test \
-    --hdf5_output_dir Echo_JEPA_Embeddings/MIMIC_1024d
+    --shard_dir Echo_Clip/video_pretraining_v3/embeddings/clip_encoder_v3_best_bermuda_shards \
+    --hdf5_output_dir Echo_JEPA_Embeddings/JEPA_CLIP_1024d_bermuda

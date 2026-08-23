@@ -5,13 +5,14 @@
 #SBATCH --mem=256G
 #SBATCH --gres=gpu:1
 #SBATCH --time=1:00:00
+#SBATCH --partition=bch-gpu-pe
 set -e
 source ~/miniconda3/etc/profile.d/conda.sh
 conda activate /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/env
 cd /lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/echofocus_mini
 
 python -u eval_external_chd.py \
-    --checkpoint results/ce/v3_best/best.pt \
-    --embeddings ../video_pretraining_v3/embeddings/clip_encoder_v3_best_4x1024_outside.npz \
+    --checkpoint results/fl_jepa_baseline_v2/best.pt \
+    --embeddings ../video_pretraining_v2/embeddings/fl_echojepa_baseline_v2_4x1024_outside.npz \
     --train_manifest ../manifests/platon_train.txt \
-    --output_dir results/ce/v3_best/external
+    --output_dir results/fl_jepa_baseline_v2/external
