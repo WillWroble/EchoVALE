@@ -74,16 +74,28 @@ class CausalDecoder(nn.Module):
         for layer in self.layers:
             x = layer(x, visual)
         return self.lm_head(self.norm(x))
-
     @torch.no_grad()
-    def generate(self, visual_tokens, bos_id, eos_id, max_len=None):
-        """Greedy autoregressive generation."""
+    def generate(self, visual_tokens, bos_id, eos_id, max_len=None,
+                 eos_bias=0.0, repeat_penalty=1.0):
+        """Greedy autoregressive generation.
+        eos_bias: additive boost to [SEP] logit (higher = stop sooner)
+        repeat_penalty: divide logits of already-generated tokens (>1 = less repetition)
+        """
         max_len = max_len or self.max_len
         B = visual_tokens.shape[0]
         ids = torch.full((B, 1), bos_id, dtype=torch.long,
                          device=visual_tokens.device)
         for _ in range(max_len - 1):
             logits = self(ids, visual_tokens)[:, -1]
+
+            if eos_bias != 0.0:
+                logits[:, eos_id] += eos_bias
+
+            if repeat_penalty != 1.0:
+                for b in range(B):
+                    seen = ids[b].unique()
+                    logits[b, seen] /= repeat_penalty
+
             next_id = logits.argmax(dim=-1, keepdim=True)
             ids = torch.cat([ids, next_id], dim=1)
             if (next_id == eos_id).all():

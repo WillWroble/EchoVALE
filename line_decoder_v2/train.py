@@ -20,7 +20,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
 from src.models.vision_transformer import vit_large
@@ -34,6 +34,57 @@ from dataset import PairDataset
 # --------------------------------------------------------------------------
 # Setup
 # --------------------------------------------------------------------------
+def warmstart_from_bert(decoder, bert_name='michiyasunaga/BioLinkBERT-large'):
+    """Copy token/pos embeddings + SA weights from first 6 BERT layers.
+    CA layers stay random init."""
+    from transformers import AutoModel
+    bert = AutoModel.from_pretrained(bert_name)
+
+    # Embeddings
+    decoder.token_emb.weight.data.copy_(
+        bert.embeddings.word_embeddings.weight.data)
+    max_len = decoder.pos_emb.weight.shape[0]
+    decoder.pos_emb.weight.data.copy_(
+        bert.embeddings.position_embeddings.weight.data[:max_len])
+
+    # SA layers from BERT layers 0..5
+    for i, layer in enumerate(decoder.layers):
+        bl = bert.encoder.layer[i]
+
+        # Q/K/V → MHA in_proj
+        layer.self_attn.in_proj_weight.data.copy_(torch.cat([
+            bl.attention.self.query.weight.data,
+            bl.attention.self.key.weight.data,
+            bl.attention.self.value.weight.data], dim=0))
+        layer.self_attn.in_proj_bias.data.copy_(torch.cat([
+            bl.attention.self.query.bias.data,
+            bl.attention.self.key.bias.data,
+            bl.attention.self.value.bias.data], dim=0))
+
+        # Output projection
+        layer.self_attn.out_proj.weight.data.copy_(
+            bl.attention.output.dense.weight.data)
+        layer.self_attn.out_proj.bias.data.copy_(
+            bl.attention.output.dense.bias.data)
+
+        # SA LayerNorm (post-norm in BERT, pre-norm in ours — still better than random)
+        layer.sa_norm.weight.data.copy_(
+            bl.attention.output.LayerNorm.weight.data)
+        layer.sa_norm.bias.data.copy_(
+            bl.attention.output.LayerNorm.bias.data)
+
+        # FFN
+        layer.ffn[0].weight.data.copy_(bl.intermediate.dense.weight.data)
+        layer.ffn[0].bias.data.copy_(bl.intermediate.dense.bias.data)
+        layer.ffn[2].weight.data.copy_(bl.output.dense.weight.data)
+        layer.ffn[2].bias.data.copy_(bl.output.dense.bias.data)
+
+        # FFN LayerNorm
+        layer.ff_norm.weight.data.copy_(bl.output.LayerNorm.weight.data)
+        layer.ff_norm.bias.data.copy_(bl.output.LayerNorm.bias.data)
+
+    del bert
+    print('Warm-started SA + embeddings from BioLinkBERT-large', flush=True)
 
 def setup_ddp():
     dist.init_process_group(backend='nccl', timeout=timedelta(minutes=60))
@@ -110,6 +161,7 @@ def main():
     p.add_argument('--val_manifest', required=True)
     p.add_argument('--output_dir', default='results/v1')
     p.add_argument('--min_score', type=float, default=0.30)
+    p.add_argument('--val_min_score', type=float, default=0.30)
     p.add_argument('--batch_size', type=int, default=128)
     p.add_argument('--lr', type=float, default=1e-4)
     p.add_argument('--weight_decay', type=float, default=0.01)
@@ -117,15 +169,17 @@ def main():
     p.add_argument('--steps_per_epoch', type=int, default=8000)
     p.add_argument('--val_steps', type=int, default=500)
     p.add_argument('--warmup_steps', type=int, default=500)
-    p.add_argument('--dim', type=int, default=512)
-    p.add_argument('--n_heads', type=int, default=8)
+    p.add_argument('--dim', type=int, default=1024)
+    p.add_argument('--n_heads', type=int, default=16)
     p.add_argument('--n_layers', type=int, default=6)
     p.add_argument('--max_len', type=int, default=32)
     p.add_argument('--dropout', type=float, default=0.1)
     p.add_argument('--num_workers', type=int, default=8)
     p.add_argument('--log_every', type=int, default=50)
     p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--sep_weight', type=float, default=1)
     p.add_argument('--resume', default=None)
+    p.add_argument('--warmstart_bert', action='store_true')
     args = p.parse_args()
 
     rank, world, local_rank = setup_ddp()
@@ -149,12 +203,18 @@ def main():
     pooler = load_frozen_pooler(args.v3_checkpoint, device)
 
     tokenizer = AutoTokenizer.from_pretrained('michiyasunaga/BioLinkBERT-large')
+    # after tokenizer init
+    sep_weight = torch.ones(tokenizer.vocab_size, device=device)
+    sep_weight[tokenizer.sep_token_id] = args.sep_weight
 
     decoder = CausalDecoder(
         vocab_size=tokenizer.vocab_size,
         dim=args.dim, visual_dim=1024, n_heads=args.n_heads,
         n_layers=args.n_layers, max_len=args.max_len, dropout=args.dropout,
     ).to(device)
+
+    if args.warmstart_bert:
+        warmstart_from_bert(decoder)
     decoder = DDP(decoder, device_ids=[local_rank])
 
     n_params = sum(p.numel() for p in decoder.parameters() if p.requires_grad)
@@ -167,23 +227,34 @@ def main():
     train_ds = PairDataset(
         args.clip_line_csv, args.h5_path, args.line_filters, args.min_score,
         manifest=args.train_manifest, max_len=args.max_len,
-        epoch_size=args.steps_per_epoch * args.batch_size,
     )
     if is_main:
         print('Loading validation pairs...', flush=True)
     val_ds = PairDataset(
-        args.clip_line_csv, args.h5_path, args.line_filters, args.min_score,
+        args.clip_line_csv, args.h5_path, args.line_filters, args.val_min_score,
         manifest=args.val_manifest, max_len=args.max_len,
-        epoch_size=args.val_steps * args.batch_size,
+    )
+
+    train_sampler = WeightedRandomSampler(
+        train_ds.weights,
+        num_samples=args.steps_per_epoch * args.batch_size,
+        replacement=True,
+    )
+    val_sampler = WeightedRandomSampler(
+        val_ds.weights,
+        num_samples=args.val_steps * args.batch_size,
+        replacement=True,
     )
 
     train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, num_workers=args.num_workers,
-        pin_memory=True, drop_last=True, worker_init_fn=worker_init_fn,
+        train_ds, batch_size=args.batch_size, sampler=train_sampler,
+        num_workers=args.num_workers, pin_memory=True,
+        drop_last=True, worker_init_fn=worker_init_fn,
     )
     val_loader = DataLoader(
-        val_ds, batch_size=args.batch_size, num_workers=args.num_workers,
-        pin_memory=True, drop_last=True, worker_init_fn=worker_init_fn,
+        val_ds, batch_size=args.batch_size, sampler=val_sampler,
+        num_workers=args.num_workers, pin_memory=True,
+        drop_last=True, worker_init_fn=worker_init_fn,
     )
 
     # ---- Optimizer -------------------------------------------------------
@@ -227,7 +298,8 @@ def main():
                 logits = decoder(dec_input, visual)
                 loss = F.cross_entropy(
                     logits.float().view(-1, logits.size(-1)),
-                    labels.view(-1), ignore_index=-100)
+                    labels.view(-1), ignore_index=-100,
+                    weight=sep_weight)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -269,7 +341,8 @@ def main():
                     logits = decoder(dec_input, visual)
                     loss = F.cross_entropy(
                         logits.float().view(-1, logits.size(-1)),
-                        labels.view(-1), ignore_index=-100)
+                        labels.view(-1), ignore_index=-100,
+                        weight=sep_weight)
 
                 val_loss_sum += loss.item()
                 val_steps += 1
@@ -293,12 +366,21 @@ def main():
         if is_main:
             decoder.eval()
             with torch.no_grad():
-                # grab one val batch
-                clips, dec_input, labels = next(iter(val_loader))
-                clips = clips[:4].to(device)
-                dec_input = dec_input[:4].to(device)
+                n_gen = 10
+                indices = np.random.choice(len(val_ds), n_gen, replace=False, p=val_ds.weights)
+                gen_clips = []
+                gen_dec = []
+                gen_paths = []
+                for i in indices:
+                    clip, di, _ = val_ds[i]
+                    gen_clips.append(clip)
+                    gen_dec.append(di)
+                    gen_paths.append(val_ds.video_paths[i])
 
-                visual = get_visual_tokens(encoder, pooler, clips)
+                clips_t = torch.stack(gen_clips).to(device)
+                dec_t = torch.stack(gen_dec).to(device)
+
+                visual = get_visual_tokens(encoder, pooler, clips_t)
                 gen_ids = decoder.module.generate(
                     visual, bos_id=tokenizer.cls_token_id,
                     eos_id=tokenizer.sep_token_id)
@@ -306,14 +388,14 @@ def main():
                 gen_texts = tokenizer.batch_decode(
                     gen_ids, skip_special_tokens=True)
                 tgt_texts = tokenizer.batch_decode(
-                    dec_input, skip_special_tokens=True)
+                    dec_t, skip_special_tokens=True)
 
                 print('  --- samples ---', flush=True)
-                for t, g in zip(tgt_texts, gen_texts):
+                for path, t, g in zip(gen_paths, tgt_texts, gen_texts):
+                    print(f'    clip:      {path}')
                     print(f'    target:    {t}')
                     print(f'    generated: {g}')
                     print()
-
         # ---- Checkpoint --------------------------------------------------
         if is_main:
             ckpt_data = {

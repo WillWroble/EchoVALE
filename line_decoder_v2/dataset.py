@@ -1,8 +1,8 @@
 """Score-weighted (clip, line) pair dataset for decoder training.
 
 Loads clip_line_table.csv, filters pairs above --min_score threshold,
-samples proportional to score. Delegates all video loading to
-VideoDataset from Echo_JEPA (same loader as video_pretraining_v3).
+samples proportional to score. Video loading extracted from
+Echo_JEPA's VideoDataset.loadvideo_cv2 / _sample_from_cap.
 """
 
 import csv
@@ -10,6 +10,7 @@ import os
 import re
 from pathlib import Path
 
+import cv2
 import h5py
 import numpy as np
 import torch
@@ -17,22 +18,59 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 from transformers import AutoTokenizer
 
-from src.datasets.video_dataset import VideoDataset
-
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1, 1)
 
 
-class ClipTransform:
-    def __init__(self, resolution=224):
-        self.resolution = resolution
+def load_clip_cv2(path, frames_per_clip=16, frame_step=2):
+    """Load a random clip from an AVI. Matches VideoDataset._sample_from_cap
+    with num_clips=1, random_clip_sampling=True."""
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise RuntimeError(f'cannot open {path}')
 
-    def __call__(self, buffer):
-        x = torch.from_numpy(buffer).permute(0, 3, 1, 2).float() / 255.0
-        x = F.interpolate(x, size=(self.resolution, self.resolution),
-                          mode='bilinear', align_corners=False)
-        x = x.permute(1, 0, 2, 3)
-        return (x - MEAN) / STD
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    clip_len = frames_per_clip * frame_step
+
+    if frame_count >= clip_len:
+        end = np.random.randint(clip_len, frame_count + 1)
+        start = end - clip_len
+        indices = np.linspace(start, end, num=frames_per_clip)
+        indices = np.clip(indices, start, end - 1).astype(np.int64)
+    else:
+        sample_len = min(clip_len, frame_count) - 1
+        base = max(1, sample_len // frame_step)
+        indices = np.linspace(0, sample_len, num=base)
+        if base < frames_per_clip:
+            indices = np.concatenate(
+                (indices, np.ones(frames_per_clip - base) * sample_len))
+        indices = np.clip(indices, 0, max(0, frame_count - 1)).astype(np.int64)
+
+    # sequential read up to max index, then pick
+    max_idx = int(indices.max())
+    all_frames = []
+    for _ in range(max_idx + 1):
+        ret, frame = cap.read()
+        if ret:
+            all_frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        elif all_frames:
+            all_frames.append(all_frames[-1])
+        else:
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 224
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 224
+            all_frames.append(np.zeros((h, w, 3), dtype=np.uint8))
+    cap.release()
+
+    return np.stack([all_frames[i] for i in indices])
+
+
+def clip_transform(buffer, resolution=224):
+    """(T, H, W, 3) uint8 → (3, T, H, W) normalized float."""
+    x = torch.from_numpy(buffer).permute(0, 3, 1, 2).float() / 255.0
+    x = F.interpolate(x, size=(resolution, resolution),
+                      mode='bilinear', align_corners=False)
+    x = x.permute(1, 0, 2, 3)
+    return (x - MEAN) / STD
 
 
 def merge_soft_wraps(lines):
@@ -60,9 +98,11 @@ class PairDataset(Dataset):
 
     def __init__(self, csv_path, h5_path, line_filters, min_score,
                  manifest=None, frames_per_clip=16, frame_step=2,
-                 resolution=224, max_len=32, epoch_size=1024000):
+                 resolution=224, max_len=32):
         super().__init__()
-        self.epoch_size = epoch_size
+        self.frames_per_clip = frames_per_clip
+        self.frame_step = frame_step
+        self.resolution = resolution
 
         # ---- study lines from h5 ----------------------------------------
         filters = load_filters(line_filters)
@@ -105,28 +145,13 @@ class PairDataset(Dataset):
                         line_texts.append(lines[li])
                         scores.append(p)
 
-        self.video_paths = video_paths
-        self.line_texts = line_texts
-        scores = np.array(scores, dtype=np.float64)
-        scores /= scores.sum()
-        self.cum_weights = np.cumsum(scores)
-
-        # ---- VideoDataset for clip loading --------------------------------
-        rank = int(os.environ.get('LOCAL_RANK', os.environ.get('RANK', 0)))
-        manifest_tag = Path(manifest).stem if manifest else 'all'
-        video_csv = Path(csv_path).parent / f'_pair_videos_{manifest_tag}_r{rank}.csv'
-        unique_vids = sorted(set(video_paths))
-        with open(video_csv, 'w') as f:
-            for vid in unique_vids:
-                f.write(f'{vid} 0\n')
-
-        self.video_dataset = VideoDataset(
-            [str(video_csv)], transform=ClipTransform(resolution),
-            frames_per_clip=frames_per_clip, frame_step=frame_step,
-            num_clips=1, random_clip_sampling=True,
-        )
-        self.path_to_vidx = {p: i for i, p in
-                             enumerate(self.video_dataset.samples)}
+        #self.video_paths = video_paths
+        #self.line_texts = line_texts
+        self.video_paths = np.array(video_paths, dtype=object)
+        self.line_texts = np.array(line_texts, dtype=object)
+        
+        self.weights = np.array(scores, dtype=np.float64)
+        self.weights /= self.weights.sum()
 
         # ---- pre-tokenize ------------------------------------------------
         self.tokenizer = AutoTokenizer.from_pretrained(
@@ -142,26 +167,24 @@ class PairDataset(Dataset):
                 enc['attention_mask'][0].astype(np.int64),
             )
 
+        n_vids = len(set(video_paths))
         print(f'PairDataset: {len(self.video_paths):,} pairs, '
               f'{len(unique_lines):,} unique lines, '
-              f'{len(unique_vids):,} videos, '
+              f'{n_vids:,} videos, '
               f'{len(study_lines):,} studies', flush=True)
 
     def __len__(self):
-        return self.epoch_size
+        return len(self.video_paths)
 
     def __getitem__(self, idx):
         for _ in range(10):
             try:
-                pair_idx = np.searchsorted(
-                    self.cum_weights, np.random.random())
-                pair_idx = min(pair_idx, len(self.video_paths) - 1)
+                buffer = load_clip_cv2(
+                    self.video_paths[idx],
+                    self.frames_per_clip, self.frame_step)
+                clip = clip_transform(buffer, self.resolution)
 
-                vidx = self.path_to_vidx[self.video_paths[pair_idx]]
-                buffer_list, _, _ = self.video_dataset[vidx]
-                clip = buffer_list[0]
-
-                ids, mask = self.token_cache[self.line_texts[pair_idx]]
+                ids, mask = self.token_cache[self.line_texts[idx]]
                 input_ids = torch.from_numpy(ids)
                 attn_mask = torch.from_numpy(mask)
 
@@ -171,11 +194,12 @@ class PairDataset(Dataset):
 
                 return clip, decoder_input, labels
             except Exception:
+                idx = np.random.randint(len(self.video_paths))
                 continue
 
         # fallback: zero sample, ignored by loss
         T = list(self.token_cache.values())[0][0].shape[0] - 1
-        C, F, H, W = 3, 16, 224, 224
-        return (torch.zeros(C, F, H, W),
+        return (torch.zeros(3, self.frames_per_clip, self.resolution,
+                            self.resolution),
                 torch.zeros(T, dtype=torch.long),
                 torch.full((T,), -100, dtype=torch.long))
