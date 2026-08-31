@@ -1,11 +1,10 @@
-"""Encode all unique lines through trained LineEncoder.
+"""Encode all unique lines through trained LineEncoder (model_SA, BioLinkBERT-large).
 
 Usage:
     python -u encode.py \
-        --checkpoint results/v1/latest.pt \
-        --h5_path data/study_findings.h5 \
-        --output results/v1/line_embeddings.npz \
-        --batch_size 512
+        --checkpoint results/v3/best.pt \
+        --h5_path .../line_tokenizer/data/study_findings.h5 \
+        --output results/v3/line_embeddings.npz
 """
 
 import argparse
@@ -17,24 +16,37 @@ import numpy as np
 import torch
 from transformers import AutoTokenizer
 
+import sys
+sys.path.insert(0, '/lab-share/Cardio-Mayourian-e2/Public/Echo_Clip/line_tokenizer_v2')
 from model_SA import LineEncoder
+from dataset import merge_soft_wraps
 
 MAX_LENGTH = 128
 
 
-def collect_unique_lines(h5_path, line_filters=None):
-    """Scan H5 for all unique line strings."""
+def collect_unique_lines(h5_path, manifest=None, line_filters=None):
     if line_filters:
         patterns = [re.compile(l.strip(), re.IGNORECASE) for l in open(line_filters)
                     if l.strip() and not l.startswith("#")]
     else:
         patterns = []
 
+    if manifest:
+        keep_sids = set(str(int(float(x)))
+                        for x in Path(manifest).read_text().split())
+        print(f"Manifest: {len(keep_sids):,} studies", flush=True)
+    else:
+        keep_sids = None
+
     unique = set()
     with h5py.File(h5_path, "r") as f:
         for sid in f.keys():
+            if keep_sids and str(int(float(sid))) not in keep_sids:
+                continue
             lines = [x.decode("utf-8") if isinstance(x, bytes) else x
                      for x in f[sid][()]]
+            lines = merge_soft_wraps(lines)
+            lines = [l.lstrip("\u2022 ").strip() for l in lines]
             if patterns:
                 lines = [l for l in lines if not any(p.search(l) for p in patterns)]
             unique.update(lines)
@@ -61,6 +73,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--h5_path", required=True)
+    p.add_argument("--manifest", default=None)
     p.add_argument("--output", required=True)
     p.add_argument("--batch_size", type=int, default=512)
     p.add_argument("--line_filters", default=None)
@@ -68,18 +81,15 @@ def main():
     args = p.parse_args()
 
     device = torch.device(args.device)
-    #tokenizer = AutoTokenizer.from_pretrained("emilyalsentzer/Bio_ClinicalBERT")
     tokenizer = AutoTokenizer.from_pretrained("michiyasunaga/BioLinkBERT-large")
 
-
     model = LineEncoder().to(device)
-    #model.load_state_dict(torch.load(args.checkpoint, weights_only=True, map_location=device))
+    ckpt = torch.load(args.checkpoint, weights_only=False, map_location=device)
     state = {k.replace("module.", ""): v for k, v in ckpt["encoder"].items()}
     model.load_state_dict(state)
-    
     print("Loaded checkpoint", flush=True)
 
-    lines = collect_unique_lines(args.h5_path, args.line_filters)
+    lines = collect_unique_lines(args.h5_path, args.manifest, args.line_filters)
     embeddings = encode_all(model, tokenizer, lines, args.batch_size, device)
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)

@@ -222,8 +222,62 @@ def main():
         if (i + chunk_sz) % 2000 < chunk_sz:
             print(f"  {min(i+chunk_sz, N_clips)}/{N_clips}", flush=True)
 
+    
     clip_ranks = torch.tensor(clip_ranks, dtype=torch.float32)
 
+    # Per-line hit tracking at R@10
+    print("Computing per-line hit rates...", flush=True)
+    line_hits = defaultdict(int)    # line_idx → times it appeared in top 10
+    line_total = defaultdict(int)   # line_idx → times it was a positive
+    line_pred = defaultdict(int)    # line_idx → times it appeared in ANY clip's top K
+    line_correct = defaultdict(int) # line_idx → times it appeared in top K AND was a positive
+    
+    for i in range(0, N_clips, chunk_sz):
+        c = clip_embs[i:i+chunk_sz]
+        sims = (c @ line_embs.T) * scale
+        top10 = sims.argsort(dim=1, descending=True)[:, :10]
+        for j in range(len(c)):
+            pos = clip_to_pos[i + j]
+            if not pos:
+                continue
+            top10_set = set(top10[j].tolist())
+            for lid in top10[j].tolist():
+                line_pred[lid] += 1
+                if lid in pos:
+                    line_correct[lid] += 1
+            for lid in pos:
+                line_total[lid] += 1
+                if lid in top10_set:
+                    line_hits[lid] += 1
+
+    # Print top retrieved lines
+    hit_rates = [(lid, line_hits[lid] / line_total[lid], line_hits[lid], line_total[lid])
+                 for lid in line_total if line_total[lid] >= 5]
+    hit_rates.sort(key=lambda x: -x[1])
+
+    print(f"\nTop 30 most retrievable lines (min 5 appearances):")
+    for lid, rate, hits, total in hit_rates[:30]:
+        print(f"  {rate:.3f} ({hits:>4d}/{total:>4d})  {all_lines[lid][:70]}")
+
+    print(f"\nBottom 30 least retrievable lines (min 5 appearances):")
+    for lid, rate, hits, total in hit_rates[-30:]:
+        print(f"  {rate:.3f} ({hits:>4d}/{total:>4d})  {all_lines[lid][:70]}")
+    
+    
+    # Precision per line
+    prec_rates = [(lid, line_correct[lid] / line_pred[lid], line_correct[lid], line_pred[lid])
+                  for lid in line_pred if line_pred[lid] >= 5]
+    prec_rates.sort(key=lambda x: -x[1])
+
+    print(f"\nTop 30 highest precision lines at R@10 (min 5 predictions):")
+    for lid, rate, correct, total in prec_rates[:30]:
+        print(f"  {rate:.3f} ({correct:>4d}/{total:>4d})  {all_lines[lid][:70]}")
+
+    print(f"\nBottom 30 lowest precision lines at R@10 (min 5 predictions):")
+    for lid, rate, correct, total in prec_rates[-30:]:
+        print(f"  {rate:.3f} ({correct:>4d}/{total:>4d})  {all_lines[lid][:70]}")
+    
+    
     # Report
     print(f"\n{'='*60}")
     print(f"Clip → Line Retrieval ({N_clips} clips, {N_lines} lines)")

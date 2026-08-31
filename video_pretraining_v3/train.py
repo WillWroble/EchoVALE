@@ -163,7 +163,7 @@ class LineBank:
                 lines = merge_soft_wraps(lines)
                 lines = [l.lstrip("\u2022 ").strip() for l in lines]
                 lines = [l for l in lines if keep(l)]
-                if len(lines) >= 1:
+                if len(lines) >= self.K:
                     self.study_lines[sid] = lines
 
         print(f"LineBank[{field}]: {len(self.study_lines):,} studies", flush=True)
@@ -190,7 +190,7 @@ class LineBank:
         self.token_ids = {l: enc["input_ids"][i] for i, l in enumerate(self.all_lines)}
         self.token_masks = {l: enc["attention_mask"][i] for i, l in enumerate(self.all_lines)}
 
-    """
+    
     def sample_positives(self, sid):
         lines = self.study_lines.get(sid)
         if lines is None:
@@ -203,6 +203,7 @@ class LineBank:
         ids = np.stack([self.token_ids[l] for l in chosen])
         masks = np.stack([self.token_masks[l] for l in chosen])
         return ids, masks
+    
     """
     def sample_positives(self, sid):
         lines = self.study_lines.get(sid)
@@ -221,6 +222,7 @@ class LineBank:
             masks[i] = self.token_masks[l]
         return ids, masks
 
+    """
     def sample_negatives(self, N):
         idxs = np.random.choice(len(self.all_lines), N, replace=False, p=self.neg_probs)
         chosen = [self.all_lines[i] for i in idxs]
@@ -261,7 +263,6 @@ Multi-positive InfoNCE. logits: [B, K + N_neg], first K are positives.
     Once positives hold all the mass the gradient vanishes regardless of how
     it is distributed among them, so specialization is not penalized.
 """    
-"""
 def infonce_loss(logits, K):
     logits = logits.float()
     pos_lse = torch.logsumexp(logits[:, :K], dim=1)
@@ -270,11 +271,11 @@ def infonce_loss(logits, K):
 
 """
 def infonce_loss(logits, K):
-    """L_out: mean of per-positive log-probs. Equalizes across positives."""
     logits = logits.float()
     all_lse = torch.logsumexp(logits, dim=1, keepdim=True)   # [B, 1]
     per_pos = logits[:, :K] - all_lse                         # [B, K]
     return -per_pos.mean()
+"""
 # ---------------------------------------------------------------------------
 # LR schedule
 # ---------------------------------------------------------------------------
@@ -302,7 +303,7 @@ def main():
     p.add_argument("--line_filters", default=None)
 
     # encoder
-    p.add_argument("--encoder_checkpoint", required=True)
+    p.add_argument("--encoder_checkpoint", required=False)
     p.add_argument("--model_name", default="vit_large")
 
     # architecture
@@ -320,8 +321,6 @@ def main():
     p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--ipe", type=int, default=300)
     p.add_argument("--val_ipe", type=int, default=100)
-    p.add_argument("--frames_per_clip", type=int, default=16)
-    p.add_argument("--frame_step", type=int, default=2)
     p.add_argument("--resolution", type=int, default=224)
     p.add_argument("--num_workers", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
@@ -366,12 +365,12 @@ def main():
 
     train_dataset = VideoDataset(
         [str(train_csv)], transform=transform,
-        frames_per_clip=args.frames_per_clip, frame_step=args.frame_step,
+        frames_per_clip=16, frame_step=None, fps=24,
         num_clips=1, random_clip_sampling=True,
     )
     val_dataset = VideoDataset(
         [str(val_csv)], transform=transform,
-        frames_per_clip=args.frames_per_clip, frame_step=args.frame_step,
+        frames_per_clip=16, frame_step=None, fps=24,
         num_clips=1, random_clip_sampling=True,
     )
 
@@ -394,6 +393,11 @@ def main():
         print("loading frozen encoder...", flush=True)
     encoder = load_frozen_encoder(args.encoder_checkpoint, args.model_name, device)
 
+    #encoder = vit.vit_large(
+    #    img_size=(224, 224), patch_size=16, num_frames=16,
+    #    tubelet_size=2, use_rope=True, use_sdpa=True, uniform_power=True,
+    #).to(device) 
+    
     pooler = AttentivePooler(
         num_queries=1, embed_dim=args.embed_dim,
         num_heads=args.num_heads, depth=args.depth,
@@ -415,7 +419,7 @@ def main():
         nn.Linear(4 * args.embed_dim, args.embed_dim),
     ).to(device)
     video_proj = DDP(video_proj, device_ids=[local_rank])
-
+    #encoder = DDP(encoder, device_ids=[local_rank])
     line_encoder = DDP(line_encoder, device_ids=[local_rank], find_unused_parameters=True)
 
     # CLIP-style learnable temperature, init 1/0.07
@@ -424,7 +428,9 @@ def main():
 
     # ---- Optimizer -------------------------------------------------------
     params = (list(pooler.parameters()) + list(video_proj.parameters())
-              + list(line_encoder.parameters()) + [logit_scale])
+            + list(line_encoder.parameters()) + [logit_scale])
+    #params = (list(encoder.parameters()) + list(video_proj.parameters())
+    #      + list(line_encoder.parameters()) + [logit_scale])
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     total_steps = args.epochs * args.ipe
 
@@ -432,9 +438,9 @@ def main():
         n_pooler = sum(p.numel() for p in pooler.parameters() if p.requires_grad)
         n_line = sum(p.numel() for p in line_encoder.parameters() if p.requires_grad)
         print(f"pooler: {n_pooler / 1e6:.1f}M  line_encoder: {n_line / 1e6:.1f}M  "
-              f"total steps: {total_steps}", flush=True)
+                f"total steps: {total_steps}", flush=True)
 
-    # ---- Resume ----------------------------------------------------------
+        # ---- Resume ----------------------------------------------------------
     start_epoch = 0
     global_step = 0
     best_val = float("inf")
@@ -442,6 +448,7 @@ def main():
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         pooler.module.load_state_dict(ckpt["pooler"])
         line_encoder.module.load_state_dict(ckpt["encoder"])
+        #encoder.module.load_state_dict(ckpt["encoder_vitl"])  # add this
         video_proj.module.load_state_dict(ckpt["v_proj"])
         with torch.no_grad():
             logit_scale.copy_(ckpt["logit_scale"].to(device))
@@ -459,6 +466,7 @@ def main():
         train_sampler.set_epoch(epoch)
         train_iter = iter(train_loader)
         pooler.train()
+        #encoder.train()
         line_encoder.train()
         video_proj.train()
 
@@ -491,9 +499,9 @@ def main():
             pos_ids = torch.from_numpy(np.stack(pos_ids)).to(device)    # [B, K, 128]
             pos_masks = torch.from_numpy(np.stack(pos_masks)).to(device)
 
-            #neg_ids, neg_masks = line_bank.sample_negatives(args.N_neg)
-            #neg_ids = torch.from_numpy(neg_ids).to(device)              # [N_neg, 128]
-            #neg_masks = torch.from_numpy(neg_masks).to(device)
+            neg_ids, neg_masks = line_bank.sample_negatives(args.N_neg)
+            neg_ids = torch.from_numpy(neg_ids).to(device)              # [N_neg, 128]
+            neg_masks = torch.from_numpy(neg_masks).to(device)
 
             # LR
             lr = cosine_lr(global_step, total_steps, args.lr, args.warmup_steps)
@@ -507,8 +515,9 @@ def main():
 
             # Forward — trainable
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                """
                 clip_embs = video_proj(pooler(patches).squeeze(1))      # [B, 1024]
+                #clip_embs = video_proj(patches.mean(dim=1))
+
                 clip_embs = F.normalize(clip_embs.float(), dim=-1)
 
                 all_ids = torch.cat([pos_ids.view(-1, 128), neg_ids])
@@ -534,10 +543,11 @@ def main():
                 scale = logit_scale.exp().clamp(max=100.0)
                 logits = (clip_embs @ text_embs.T) * scale
                 labels = torch.arange(B, device=device)
+                """
 
-            #loss = infonce_loss(logits, args.K)
+            loss = infonce_loss(logits, args.K)
 
-            loss = F.cross_entropy(logits, labels)
+            #loss = F.cross_entropy(logits, labels)
             optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -553,6 +563,7 @@ def main():
 
         # ---- Val ---------------------------------------------------------
         pooler.eval()
+        #encoder.eval()
         line_encoder.eval()
         video_proj.eval()
         val_loss_sum, val_n = 0.0, 0
@@ -580,14 +591,15 @@ def main():
                     pos_masks.append(masks)
                 pos_ids = torch.from_numpy(np.stack(pos_ids)).to(device)
                 pos_masks = torch.from_numpy(np.stack(pos_masks)).to(device)
-                #neg_ids, neg_masks = line_bank.sample_negatives(args.N_neg)
-                #neg_ids = torch.from_numpy(neg_ids).to(device)
-                #neg_masks = torch.from_numpy(neg_masks).to(device)
+                neg_ids, neg_masks = line_bank.sample_negatives(args.N_neg)
+                neg_ids = torch.from_numpy(neg_ids).to(device)
+                neg_masks = torch.from_numpy(neg_masks).to(device)
 
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     patches = encoder(clips)
-                    """
+                    
                     clip_embs = video_proj(pooler(patches).squeeze(1))
+                    #clip_embs = video_proj(patches.mean(dim=1))
                     clip_embs = F.normalize(clip_embs.float(), dim=-1)
                     all_ids = torch.cat([pos_ids.view(-1, 128), neg_ids])
                     all_masks = torch.cat([pos_masks.view(-1, 128), neg_masks])
@@ -610,9 +622,10 @@ def main():
                     scale = logit_scale.exp().clamp(max=100.0)
                     logits = (clip_embs @ text_embs.T) * scale
                     labels = torch.arange(B, device=device)
+                    """
 
-                #val_loss = infonce_loss(logits, args.K)
-                val_loss = F.cross_entropy(logits, labels)
+                val_loss = infonce_loss(logits, args.K)
+                #val_loss = F.cross_entropy(logits, labels)
                 val_loss_sum += val_loss.item() * B
                 val_n += B
 
@@ -632,7 +645,7 @@ def main():
                   f"lr={lr:.1e}  {elapsed:.0f}s", flush=True)
 
             ckpt = {
-                "pooler": pooler.module.state_dict(),
+                "pooler": pooler.module.state_dict(),#"encoder_vitl": encoder.module.state_dict(),
                 "encoder": line_encoder.module.state_dict(),
                 "v_proj": video_proj.module.state_dict(),
                 "logit_scale": logit_scale.detach().cpu(),
